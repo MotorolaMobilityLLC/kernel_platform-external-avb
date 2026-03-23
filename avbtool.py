@@ -52,6 +52,23 @@ AVB_VBMETA_IMAGE_FLAGS_VERIFICATION_DISABLED = 2
 # Configuration for enabling logging of calls to avbtool.
 AVB_INVOCATION_LOGFILE = os.environ.get('AVB_INVOCATION_LOGFILE')
 
+
+def _get_openssl_binary():
+  """Returns the path to the OpenSSL binary to use.
+
+  If available, use the 'avb_openssl' binary located in the same directory as
+  this tool. Otherwise, fall back to 'openssl' from the system's PATH.
+  """
+  executable_dir = os.path.dirname(os.path.realpath(sys.argv[0]))
+  hermetic_openssl = os.path.join(executable_dir, 'avb_openssl')
+  if os.path.exists(hermetic_openssl):
+    return hermetic_openssl
+
+  return 'openssl'
+
+
+AVB_OPENSSL = _get_openssl_binary()
+
 # Known values for certificate "usage" field. These values must match the
 # libavb_cert implementation.
 #
@@ -417,7 +434,7 @@ class RSAPublicKey(object):
     # but unfortunately PyCrypto is not available in the builder. So
     # instead just parse openssl(1) output to get this
     # information. It's ugly but...
-    args = ['openssl', 'rsa', '-in', key_path, '-modulus', '-noout']
+    args = [AVB_OPENSSL, 'rsa', '-in', key_path, '-modulus', '-noout']
     p = subprocess.Popen(args,
                          stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE,
@@ -486,7 +503,7 @@ class RSAPublicKey(object):
 
       with tempfile.NamedTemporaryFile(delete=False) as der_tmpfile:
         p = subprocess.Popen(
-            ['openssl', 'asn1parse', '-genconf', asn1_tmpfile.name, '-out',
+            [AVB_OPENSSL, 'asn1parse', '-genconf', asn1_tmpfile.name, '-out',
             der_tmpfile.name, '-noout'])
         retcode = p.wait()
         if retcode != 0:
@@ -574,7 +591,7 @@ class RSAPublicKey(object):
             stderr=subprocess.PIPE)
       else:
         p = subprocess.Popen(
-            ['openssl', 'rsautl', '-sign', '-inkey', self.key_path, '-raw'],
+            [AVB_OPENSSL, 'rsautl', '-sign', '-inkey', self.key_path, '-raw'],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE)
@@ -623,7 +640,7 @@ class RSAPublicKey(object):
     # Verifies the signature.
     padding_and_digest = algorithm.padding + digest
     p = subprocess.Popen(
-          ['openssl', 'rsautl', '-verify', '-pubin', '-inkey', self.key_path,
+          [AVB_OPENSSL, 'rsautl', '-verify', '-pubin', '-inkey', self.key_path,
            '-keyform', 'DER', '-raw'],
           stdin=subprocess.PIPE,
           stdout=subprocess.PIPE,
@@ -657,7 +674,7 @@ class MLDSAPublicKey(object):
     if MLDSAPublicKey._IS_SUPPORTED is None:
       try:
         # Use -public-key-algorithms to list supported algorithms
-        p = subprocess.Popen(['openssl', 'list', '-public-key-algorithms'],
+        p = subprocess.Popen([AVB_OPENSSL, 'list', '-public-key-algorithms'],
                              stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE)
         pout, _ = p.communicate()
@@ -705,7 +722,7 @@ class MLDSAPublicKey(object):
     if not MLDSAPublicKey.is_supported():
       raise AvbError('ML-DSA is not supported by the system openssl.')
 
-    args = ['openssl', 'pkey', '-in', key_path, '-pubin', '-text', '-noout']
+    args = [AVB_OPENSSL, 'pkey', '-in', key_path, '-pubin', '-text', '-noout']
     p = subprocess.Popen(args,
                          stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE,
@@ -752,7 +769,7 @@ class MLDSAPublicKey(object):
 
       with tempfile.NamedTemporaryFile(delete=False) as der_tmpfile:
         p = subprocess.Popen(
-            ['openssl', 'asn1parse', '-genconf', asn1_tmpfile.name, '-out',
+            [AVB_OPENSSL, 'asn1parse', '-genconf', asn1_tmpfile.name, '-out',
             der_tmpfile.name, '-noout'])
         retcode = p.wait()
         if retcode != 0:
@@ -834,7 +851,7 @@ class MLDSAPublicKey(object):
         else:
           p = subprocess.Popen(
               [
-                  'openssl',
+                  AVB_OPENSSL,
                   'pkeyutl',
                   '-sign',
                   '-inkey',
@@ -879,7 +896,7 @@ class MLDSAPublicKey(object):
         data_tmpfile.flush()
 
         p = subprocess.Popen(
-            ['openssl', 'pkeyutl', '-verify', '-pubin', '-inkey', self.key_path,
+            [AVB_OPENSSL, 'pkeyutl', '-verify', '-pubin', '-inkey', self.key_path,
             '-sigfile', sig_tmpfile.name, '-in', data_tmpfile.name],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -905,7 +922,7 @@ def load_public_key(key_path):
   """
 
   # Attempt 1: Check if it's an RSA key (private key format)
-  args = ['openssl', 'rsa', '-in', key_path, '-noout']
+  args = [AVB_OPENSSL, 'rsa', '-in', key_path, '-noout']
   p1 = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
   p1.communicate()
   if p1.wait() == 0:
@@ -4749,7 +4766,8 @@ class Avb(object):
     return new_header
 
   def resign_image(self, image_filename, key_path, algorithm_name,
-                   signing_helper, signing_helper_with_files, auto_resize):
+                   signing_helper, signing_helper_with_files, auto_resize,
+                   rollback_index):
     """Resigns an image with a new key and algorithm.
 
     This method handles both images with a VBMeta footer and standalone
@@ -4768,6 +4786,7 @@ class Avb(object):
           that uses files for communication.
       auto_resize: If True, allows the image to be resized if the new key
           requires more space than is available.
+      rollback_index: If not None, the rollback index to use in the new header.
 
     Raises:
       AvbError: If the original signature cannot be verified, if resizing is
@@ -4791,6 +4810,8 @@ class Avb(object):
 
       new_header = self._prepare_resigned_header(header, new_alg, new_pk_size,
                                                 len(new_aux_blob))
+      if rollback_index is not None:
+        new_header.rollback_index = rollback_index
 
       new_auth_blob = self._create_new_auth_blob(
           new_header, new_aux_blob, new_key, algorithm_name, signing_helper,
@@ -5641,6 +5662,10 @@ class AvbTool(object):
         '--auto_resize',
         help='Automatically resize the image if the new key is larger.',
         action='store_true')
+    sub_parser.add_argument('--rollback_index',
+                            help='Rollback Index',
+                            type=parse_number,
+                            default=None)
 
     sub_parser.set_defaults(func=self.resign_image)
 
@@ -5890,7 +5915,8 @@ Please use '--hash_algorithm sha256'.
     """Implements the 'resign_image' sub-command."""
     self.avb.resign_image(args.image, args.key, args.algorithm,
                           args.signing_helper,
-                          args.signing_helper_with_files, args.auto_resize)
+                          args.signing_helper_with_files, args.auto_resize,
+                          args.rollback_index)
 
 
 if __name__ == '__main__':
